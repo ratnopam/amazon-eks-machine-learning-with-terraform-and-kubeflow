@@ -1,239 +1,265 @@
 # Plan: native TorchNeuron vLLM inference on Trainium2 (trn2) on EKS
 
-Status: **proposal**. Nothing below is implemented yet. Work happens on the
-`trn2-torchneuron` branch.
+**Status:** section 4, the `neuron` NodePool capacity-reservation support, is implemented. Everything else is a
+proposal. Work happens on the `trn2-torchneuron` branch.
 
 ## 1. Goal and scope
 
-Add Trainium2 inference examples that use the **native TorchNeuron** stack:
+Add Trainium2 inference that uses the **native TorchNeuron** stack:
 
 - vLLM 0.29 with the `vllm-neuron` plugin, on PyTorch's native `neuron` device;
 - built from the Neuron SDK 2.33 DLC
   `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`;
 - with no NxD Inference, `torch-neuronx` or PyTorch-XLA.
 
-The existing inf2/trn1 examples stay as they are.
+The existing inf2/trn1 path keeps working unchanged.
 
 The design has already been validated outside EKS, in
 [aws-deep-learning-ami-ubuntu-dcv-desktop](https://github.com/aws-samples/aws-deep-learning-ami-ubuntu-dcv-desktop),
 `gen-ai-inference-testing/docs/neuron/README.md`. That validation includes Qwen3 8B, 14B and 32B served on
 trn2.48xlarge. This plan carries that design over to Kubernetes.
 
-In scope:
+The guiding rule is **one of everything, except what really differs.** The two stacks differ in:
 
-1. Karpenter and the Neuron device plugin, for trn2;
-2. serving containers;
-3. examples and notebooks;
-4. docs.
+1. the base image;
+2. the engine settings;
+3. sizing.
+
+They share everything else:
+
+- the NodePool and AMI;
+- the serving charts;
+- the client, notebooks and READMEs;
+- the cache layout.
 
 Later phases: trn3, and P5 side-by-side baselines (section 9). Training is out of scope.
 
-## 2. Two stacks, side by side
+## 2. Two stacks, one platform
 
-| | **legacy** (unchanged) | **native** (new) |
+| | **legacy** | **native** |
 |---|---|---|
-| Software | vLLM 0.16, `vllm-neuron` 0.5.3 on NxD Inference, SDK 2.31.1 | vLLM 0.29, `vllm-neuron` on TorchNeuron, SDK 2.33 |
+| Software | vLLM 0.16, `vllm-neuron` 0.5.3 on NxD Inference, SDK 2.31.1 (the last legacy DLC) | vLLM 0.29, `vllm-neuron` on TorchNeuron, SDK 2.33 |
 | Hardware | inf2, trn1 (also runs on trn2) | **trn2, trn3 only** |
-| Examples | every existing `*-neuron` example | new `*-torchneuron` examples |
+| Models | Llama, Mistral, Qwen2/3 and more; encoders via the Triton python backend | Llama 3, Qwen3, Qwen3-VL, Qwen3-ASR, GPT-OSS |
 
-The native stack does not run on inf2 or trn1. If the existing examples were replaced, inf2/trn1 users would lose
-them. So the native stack is **added next to** the legacy one, not swapped in.
+Why legacy stays:
 
-## 3. Repository structure
+- it is the **only** stack on inf2/trn1, which are on-demand and widely available;
+- it is the only stack for Mistral and the encoder models;
+- it is frozen at SDK 2.31.1 anyway.
 
-### Naming rule: the suffix `-torchneuron`
+Its example files and Dockerfiles stay byte-for-byte unchanged. The native stack arrives as new files next to
+them.
 
-The new containers and examples all use the suffix `-torchneuron`. The suffix names the stack, not the instance,
-because the same image and example serve trn2 and trn3. The legacy `-neuron` names keep their meaning.
+## 3. Repository layout
 
-The suffix also keeps the existing image-update `sed` globs in `containers/*neuron*/build_tools/build_and_push.sh`
-from touching new examples:
+### Principles
 
-- `-vllm-neuron` does not match `-vllm-torchneuron`;
-- `-neuron` does not match `torchneuron`;
-- `.*-neuron/triton_server.yaml` does not match `torchneuron/triton_server.yaml`.
+- **NodePool:** one `neuron` pool for every Neuron instance (section 4).
+- **Containers:** one directory per serving framework, with the stack chosen at build time. The image records its
+  stack and applies that stack's defaults itself (section 5).
+- **Examples:** one directory per model. Each hardware target is a values file in that directory, and the README
+  and `serve.ipynb` are shared. Both stacks expose the same OpenAI-compatible API, so the client side is
+  identical.
+- **Compile cache:** one precompile Job and one cache layout for both stacks (section 6).
 
-### New paths
+### Files
 
 ```
-charts/karpenter-components/templates/
-  node-pool.yaml                    + NodePool "torchneuron"  (trn2.48xlarge; trn3.48xlarge later)
-  node-class.yaml                   + EC2NodeClass "torchneuron" (RAID0 NVMe, capacityReservationSelectorTerms)
-charts/karpenter-components/values.yaml
-                                    + torchneuron: { capacity_types, cr: { ids, tags } }
+charts/karpenter-components/          neuron NodePool/EC2NodeClass: capacity reservations   [done]
+eks-cluster/terraform/.../            karpenter_cr_neuron_ids | _tags | _capacity_types       [done]
 
-containers/
-  ray-torchneuron-vllm/             Ray Serve on the SDK 2.33 vLLM DLC  (Dockerfile, build_tools/)
-  tritonserver-torchneuron-vllm/    Triton + vllm_backend on the SDK 2.33 vLLM DLC (phase 3)
+containers/ray-pytorch-neuronx-vllm/
+  Dockerfile                          legacy, unchanged
+  Dockerfile.native                   FROM the SDK 2.33 vLLM DLC + Ray Serve
+  resources/neuron-entrypoint.sh      shared: reads /opt/program/neuron-stack, applies native defaults
+  build_tools/set_env.sh, build_and_push.sh
+                                      NEURON_VLLM_STACK=legacy|native|both (default both); the tag
+                                      carries the SDK and vLLM versions; the sed also updates
+                                      *-trn2.yaml files
+containers/tritonserver-neuronx-vllm/
+  Dockerfile                          already FROM ${BASE_IMAGE}: native = same file, 2.33 DLC (phase 3)
 
-charts/machine-learning/model-prep/
-  neuron-precompile/                Job: compile once into the shared cache before serving (section 6)
+charts/machine-learning/model-prep/neuron-precompile/
+                                      Job: compile once into the shared cache (section 6)
 
-examples/inference/
-  rayserve/meta-llama3-8b-vllm-torchneuron/      parity with the inf2 example, same model
-  rayserve/qwen3-32b-vllm-torchneuron/           parity with the GPU qwen3-32B-vllm example (P5 later)
-  vllm-openai/qwen3-32b-torchneuron/             plain `vllm serve` on the generic-server chart: first smoke test
-  triton-inference-server/vllm_backend/llama3-8b-instruct-torchneuron/   (phase 3)
-  each with: values YAML, precompile values, README.md, serve.ipynb
+examples/inference/rayserve/meta-llama3-8b-vllm-neuron/
+  rayservice.yaml                     inf2, unchanged
+  rayservice-trn2.yaml                trn2 native                                            [new]
+  README.md, serve.ipynb              shared; the notebook takes TARGET=inf2|trn2            [updated]
+examples/inference/rayserve/qwen3-32B-vllm/
+  rayservice.yaml                     GPU, unchanged
+  rayservice-trn2.yaml                trn2 native: same model as GPU, for the P5 comparison  [new]
+examples/inference/vllm-openai/qwen3-32b/
+  values-trn2.yaml                    plain `vllm serve` on the generic-server chart: first
+                                      smoke test, closest to the validated path              [new]
+examples/inference/triton-inference-server/vllm_backend/llama3-8b-instruct-neuron/
+  triton_server-trn2.yaml             phase 3                                                [new]
 
-eks-cluster/tests/test-torchneuron.yaml          trn2 smoke pod: neuron-ls, LNC, device-plugin env, eager matmul
-docs/trn2-torchneuron/
-  PLAN.md                                        this file
-  README.md                                      the stack on EKS (adapted from the desktop design doc)
+eks-cluster/tests/test-neuron-trn2.yaml
+                                      smoke pod: neuron-ls, LNC, device-plugin environment, eager op
+docs/trn2-torchneuron/PLAN.md         this file
+docs/trn2-torchneuron/README.md       the native stack on EKS (adapted from the desktop design doc)
 ```
 
-### Changed paths
+`examples/inference/README.md` gets a **Stack** column (legacy / native) and a row for each trn2 file.
 
-| Path | Change |
-|---|---|
-| `charts/karpenter-components/templates/node-pool.yaml` | Remove `trn2.48xlarge` from the legacy `neuron` pool, so trn2 nodes come from `torchneuron` only |
-| `eks-cluster/terraform/aws-eks-cluster-and-nodegroup/variables.tf` | Add `karpenter_cr_torchneuron_ids`, `karpenter_cr_torchneuron_tags` and `karpenter_torchneuron_capacity_types` (default `["reserved","on-demand"]`) |
-| `eks-cluster/terraform/aws-eks-cluster-and-nodegroup/main.tf` | Pass those variables to the `karpenter_components` release. The `reservedCapacity` gate and the capacity-reservation IAM already exist, under `karpenter_cr_enabled`. Bump `neuron-helm-chart` to the release matching SDK 2.33, if needed |
-| `examples/inference/README.md` | Add a **Stack** column (legacy / native) and rows for the new examples |
-| `README.md` | Document trn2 Capacity Blocks for the `torchneuron` pool, following the existing cudaefa section |
+**Build scripts.** The `sed` in `build_and_push.sh` rewrites only files named exactly `rayservice.yaml` and
+`triton_server.yaml`. The native build has to target the `*-trn2.yaml` files, so `build_and_push.sh` gets a small
+change.
 
-The legacy `patches/` and `patch/` directories under `containers/*neuron*` are not applied by any Dockerfile.
-Removing them is a separate cleanup, not part of this work.
+## 4. Karpenter: the existing `neuron` NodePool [done]
 
-## 4. Karpenter: the `torchneuron` NodePool
+This follows the same pattern as `cudaefa`:
 
-Today only the `cudaefa` pool can consume a capacity reservation. trn2.48xlarge is sold through Capacity Blocks
-(there is no regular On-Demand option in most Regions), so the trn2 pool needs reservation support.
+- `cr.neuron.ids` / `cr.neuron.tags` add `capacityReservationSelectorTerms` to the `neuron` EC2NodeClass;
+- `cr.neuron.capacity_types` (default `["reserved","on-demand"]`) replaces the pool's single capacity type.
 
-- **NodePool `torchneuron`:**
-  - `node.kubernetes.io/instance-type In [trn2.48xlarge]`
-  - `karpenter.sh/capacity-type In {{ capacity_types }}`
-  - taint `aws.amazon.com/neuron=true:NoSchedule`, same as the legacy pool, so existing tolerations work
-  - disruption `WhenEmpty`
-  - Consider a longer `consolidateAfter`: an empty node that is reclaimed loses its local cache, and inside a
-    Capacity Block it can be relaunched.
-- **EC2NodeClass `torchneuron`:**
-  - `amiSelectorTerms: alias al2023@latest`. This resolves to the Neuron AMI; verify that its driver supports
-    runtime 2.33.
-  - subnets tagged `karpenter.sh/discovery/neuron`, so the existing `neuron_az` variable selects the AZ.
-  - `instanceStorePolicy: RAID0`, putting trn2's local NVMe behind kubelet and containerd for images and the local
-    cache.
-  - `capacityReservationSelectorTerms` from `cr.torchneuron.ids` or `.tags`.
-  - a root volume large enough for the 2.33 DLC image.
-- **Capacity Blocks:**
-  - `neuron_az` must equal the block's AZ, or Karpenter cannot place the node.
-  - Karpenter labels reserved nodes `karpenter.sh/capacity-type=reserved`.
-  - EC2 reclaims the node at the block's end time.
+Instance types the reservation covers (trn2) launch into it, and inf2/trn1 still launch on-demand. All of this
+applies only when a Neuron reservation is configured. With none, the chart renders byte-identically to before,
+including when `cr` is enabled for cudaefa alone.
 
-## 5. Containers
+Terraform variables:
 
-`ray-torchneuron-vllm`:
+- `karpenter_cr_neuron_ids`
+- `karpenter_cr_neuron_tags`
+- `karpenter_cr_neuron_capacity_types`
+
+The `reservedCapacity` feature gate and the IAM for `capacity-reservation/*` already exist under
+`karpenter_cr_enabled`. `neuron_az` must be the reservation's AZ.
+
+Accepted trade-offs of one pool:
+
+- **Shared disruption policy.** The pool removes empty nodes after `consolidateAfter`. For a prepaid node,
+  reclaiming saves nothing and costs a relaunch, an image pull and a cache rebuild. Raise
+  `karpenter_consolidate_after` while a block is active.
+- **Shared limits and root volume size.**
+
+Possible later additions:
+
+- `instanceStorePolicy: RAID0` for the local NVMe on trn2 and trn1. It would also change trn1 nodes, so it stays
+  out until the per-replica cache fallback (section 6) needs it.
+- `trn3.48xlarge` in the instance list (section 9).
+
+## 5. Containers and stack defaults
+
+### `ray-pytorch-neuronx-vllm/Dockerfile.native`
 
 - **Base image:** `FROM` the SDK 2.33 vLLM DLC, then install Ray Serve on top.
-- **Python version risk:** the DLC is Python 3.14 and the Ray base images are 3.12. Confirm a Ray 2.5x wheel for
-  3.14 exists before committing to this layout.
-- **Fallback:** if there is no 3.14 Ray wheel, use the plain `vllm serve` example (section 7) for trn2 until there
-  is one.
+- **Python version risk:** the DLC is Python 3.14 and the Ray base images are 3.12. Confirm a Ray wheel for 3.14
+  exists first.
+- **Fallback:** if there is no 3.14 Ray wheel, use the generic-server `vllm serve` example (section 7) for trn2
+  until there is one.
+- **Later:** rebuild the legacy image from the legacy DLC plus Ray, so both stacks share one Dockerfile that
+  differs only in `BASE_IMAGE`. That changes the legacy image and needs an inf2 re-test, so it is deferred.
 
-Rules carried over from the validated design:
+### The shared entrypoint
 
-| Rule | Why |
+`neuron-entrypoint.sh` carries the stack defaults, so examples set only the model, TP, lengths and batch size.
+The defaults below are proven on the desktop:
+
+| Native default | Why |
 |---|---|
 | `PJRT_DEVICE` unset | `NEURON` selects the deprecated XLA route |
-| do not install `torch-neuronx` | the plugin ships its own TorchNeuron compile components |
+| no `torch-neuronx` in the image | the plugin ships its own TorchNeuron compile components |
 | `VLLM_NEURON_BACKEND=neuron_native` | the precompile cache activates only when it is set explicitly |
 | `NEURON_LOGICAL_NC_CONFIG=2` | the trn2 default: 4 logical cores per device, 64 per instance |
 | `NEURON_SKIP_EFA_AFFINITY=1` | without it every TP worker dies with "No EFA device found" in a container; revisit for multi-node |
 | `NKI_COMPILE_CACHE_URL` under the cache root | otherwise a warm start that compiles a new shape fails with `NCC_EVRF059` |
-| buckets in `additional-config.neuron_config` | no dynamic shapes: every (prefill, batch) bucket is a separate compile |
+| buckets generated into `additional-config.neuron_config` | no dynamic shapes: every (prefill, batch) bucket is a separate compile |
 | no `NEURON_RT_VISIBLE_CORES` | the plugin rejects it under the multiprocess executor; it wants `NEURON_VISIBLE_DEVICES` (logical ids) |
 
-Drop these legacy settings from native examples: `NEURON_CC_FLAGS=--model-type transformer ...`,
-`NEURON_COMPILED_ARTIFACTS`, `VLLM_NEURON_FRAMEWORK`, and `override_neuron_config`.
+Native files do not use the legacy-only settings `NEURON_CC_FLAGS=--model-type transformer ...`,
+`NEURON_COMPILED_ARTIFACTS`, `VLLM_NEURON_FRAMEWORK` or `override_neuron_config`.
 
 **First thing to verify on a trn2 node.** Check which environment variables the Neuron device plugin injects into
-a pod that requests `aws.amazon.com/neuron`. If it injects `NEURON_RT_VISIBLE_CORES`, the plugin will refuse to
-start. The entrypoint would then have to translate it into `NEURON_VISIBLE_DEVICES`, relative to the devices the
-pod was given. `eks-cluster/tests/test-torchneuron.yaml` exists to answer this before any example is written.
+a pod that requests `aws.amazon.com/neuron`. If it injects `NEURON_RT_VISIBLE_CORES`, the entrypoint must
+translate it into `NEURON_VISIBLE_DEVICES`, relative to the devices the pod was given. `test-neuron-trn2.yaml`
+answers this before any example is written.
 
-## 6. Compile cache on Kubernetes
+## 6. Compile cache, one layout for both stacks
 
-The first start of a configuration compiles. A later start with identical settings is warm. Three caches must
-persist together:
+Cache layout: `/fsx/neuron-cache/<model>/<stack>-sdk<ver>-tp<N>-len<L>/`.
 
-1. the NEFF cache;
-2. the precompile package;
-3. the NKI kernel cache.
+- **native:** `VLLM_CACHE_ROOT` and `NKI_COMPILE_CACHE_URL`. The NEFF cache, precompile package and NKI cache
+  persist together.
+- **legacy:** `NEURON_COMPILED_ARTIFACTS`. That is the existing mechanism, pointed at the same layout.
 
-On the desktop, replicas sharing one cache start **one after another**, because later replicas rewrite the same
-package files. On EKS a Deployment or RayService starts all its replicas at once.
+On the desktop, replicas sharing one native cache start **one after another**, because later replicas rewrite the
+same package files. A RayService or Deployment starts all its replicas at once.
 
 Plan:
 
-- a `neuron-precompile` Job runs the same image and engine config with one replica, writing to
-  `/fsx/neuron-cache/<model>/<stack>-tp<N>-len<L>/`, and exits once the server reports healthy;
-- serving replicas mount that path and start warm;
-- examples document "run precompile, then install the server".
+- the `neuron-precompile` Job runs the example's image and engine config with one replica, writes the cache, and
+  exits once the server reports healthy;
+- serving replicas then start warm;
+- examples document "precompile, then install".
 
-Open question: are concurrent warm *reads* of the cache safe? The runtime warns that a rank-less package
-"can stop with an error on a process group name". If concurrent warm starts fail, fall back to per-replica cache
-copies, made by an init container that copies from FSx to local NVMe.
+The legacy path gains a compile-once step too.
+
+Open question: are concurrent warm *reads* safe? The runtime warns that a rank-less package "can stop with an
+error on a process group name". If concurrent warm starts fail, fall back to per-replica copies, made by an init
+container that copies from FSx to local disk.
 
 ## 7. Examples
 
 trn2.48xlarge has 16 devices × 4 logical cores = 64 logical cores, and 96 GiB HBM per device.
 `TENSOR_PARALLEL_SIZE` counts logical cores.
 
-| Example | Model | TP | Pod request | Replicas per node | Purpose |
+| File | Model | TP | Pod request | Replicas per node | Purpose |
 |---|---|---|---|---|---|
-| `vllm-openai/qwen3-32b-torchneuron` | Qwen3-32B | 8 | `aws.amazon.com/neuron: 2` | 8 | Closest to the validated path. First thing to run. |
-| `rayserve/qwen3-32b-vllm-torchneuron` | Qwen3-32B | 8 | `neuron: 2` | 8 | Same model as the GPU `qwen3-32B-vllm` example, for P5 comparison |
-| `rayserve/meta-llama3-8b-vllm-torchneuron` | Llama-3-8B-Instruct | 4 | `neuron: 1` | 16 | Same model as the inf2 example |
-| `triton.../llama3-8b-instruct-torchneuron` | Llama-3-8B-Instruct | 4 | `neuron: 1` | 16 | Phase 3. Depends on Triton r26.x `vllm_backend` working with vLLM 0.29 on Python 3.14 |
+| `vllm-openai/qwen3-32b/values-trn2.yaml` | Qwen3-32B | 8 | `aws.amazon.com/neuron: 2` | 8 | First run; closest to the validated path |
+| `rayserve/qwen3-32B-vllm/rayservice-trn2.yaml` | Qwen3-32B | 8 | `neuron: 2` | 8 | Same model and client as the GPU file, for the P5 comparison |
+| `rayserve/meta-llama3-8b-vllm-neuron/rayservice-trn2.yaml` | Llama-3-8B-Instruct | 4 | `neuron: 1` | 16 | Same model as the inf2 file |
+| `triton.../llama3-8b-instruct-neuron/triton_server-trn2.yaml` | Llama-3-8B-Instruct | 4 | `neuron: 1` | 16 | Phase 3. Depends on Triton r26.x `vllm_backend` working with vLLM 0.29 on Python 3.14 |
 
-Not converted:
+Models that stay on inf2/trn1 only:
 
-- **Mistral-7B:** not an architecture the plugin implements. The plugin covers Llama 3, Qwen3, Qwen3-VL,
-  Qwen3-ASR and GPT-OSS.
-- **DeepSeek-R1-Distill-Llama-8B:** Llama architecture, so likely to work. A candidate after the first wave.
-- **Python-backend encoders** (reranker, xlm-roberta): they use `torch_xla` in `encoder_base.py`. No native vLLM
-  path exists for them, so they stay on inf2.
-- **DJL transformers-neuronx:** deprecated; left as is.
+- **Mistral-7B:** not an architecture the plugin implements.
+- **Encoder models** (reranker, xlm-roberta, via `torch_xla` in `encoder_base.py`): no native path exists.
+- **DJL transformers-neuronx:** deprecated.
 
-Each example gets:
+DeepSeek-R1-Distill-Llama-8B uses the Llama architecture, so it is a candidate for a second wave.
 
-- its values YAML;
-- precompile values;
-- a `serve.ipynb` that waits for readiness and makes OpenAI-API calls;
-- a README with expected compile time, warm-start time and sizing notes, but no measured performance numbers.
-
-A load-test Job adapted from the desktop's `bench/` (`vllm bench serve`) can follow once the examples are stable.
+Each shared README gives expected compile and warm-start times and sizing notes per target. It contains no
+measured performance numbers. A load-test Job adapted from the desktop's `bench/` (`vllm bench serve`) follows
+once the examples are stable.
 
 ## 8. Test sequence
 
 Before the Capacity Block starts:
 
-1. Implement and render-test the Karpenter changes with `helm template`.
-2. Create the cluster with `neuron_az` set to the block's AZ and the reservation passed in.
-3. Build and push `ray-torchneuron-vllm`. A trn2 is not needed: build on the ML-Ops desktop.
-4. Stage model weights to FSx with the `hf-snapshot` chart.
+1. Create the cluster with `neuron_az` set to the block's AZ, `karpenter_cr_enabled=true` and
+   `karpenter_cr_neuron_ids`.
+2. Build and push `Dockerfile.native`. A trn2 is not needed: build on the ML-Ops desktop.
+3. Stage model weights to FSx with `hf-snapshot`.
 
 During the block:
 
-1. Smoke pod (`test-torchneuron.yaml`):
+1. Smoke pod (`test-neuron-trn2.yaml`):
    - the node launches as `capacity-type=reserved`;
    - `neuron-ls` shows 16 devices with LNC 2;
    - capture the device-plugin environment;
    - an eager `torch.ones(..., device="neuron")` succeeds.
-2. `vllm-openai/qwen3-32b-torchneuron`: one replica, then precompile, then 8 replicas warm.
-3. RayService examples.
+2. `vllm-openai/qwen3-32b`: one replica, then precompile, then 8 replicas warm.
+3. RayService trn2 files.
 4. Triton (phase 3).
-5. Copy caches and logs to S3 before the block ends. EC2 reclaims the node at the end time.
+5. Optional: run a legacy example on the same trn2 node, to confirm both stacks coexist.
+6. Copy caches and logs to S3 before the block ends. EC2 reclaims the node at the end time.
+
+Once trn2 works, re-test one legacy example on an on-demand inf2 node to confirm the shared pool and entrypoint
+changes did not affect legacy.
 
 ## 9. Later phases
 
 - **trn3:**
-  - add `trn3.48xlarge` to the `torchneuron` pool;
+  - add `trn3.48xlarge` to the `neuron` pool, and add `rayservice-trn3.yaml` files where they are needed;
   - verify LNC and logical cores per device, re-derive TP for its HBM size, and test MXFP8;
   - compile caches are not portable between trn2 and trn3.
 - **P5:**
   - already in the `cudaefa` pool, which supports capacity reservations;
-  - run `qwen3-32B-vllm` on P5 next to `qwen3-32b-vllm-torchneuron`, with the same model, lengths and client.
+  - compare `qwen3-32B-vllm/rayservice.yaml` on P5 with `rayservice-trn2.yaml`, using the same model, lengths and
+    client.
 
 ## 10. Open questions
 
