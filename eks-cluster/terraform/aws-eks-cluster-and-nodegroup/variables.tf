@@ -579,9 +579,9 @@ variable "hyperpod_enabled" {
   default     = false
 }
 
-# Karpenter Capacity Reservation Configuration (ODCR and Capacity Blocks, cudaefa NodePool only)
+# Karpenter Capacity Reservation Configuration (ODCR and Capacity Blocks, cudaefa and neuron NodePools)
 variable "karpenter_cr_enabled" {
-  description = "Enable capacity reservation support (ODCR and Capacity Blocks for ML) for Karpenter cudaefa NodePool"
+  description = "Enable capacity reservation support (ODCR and Capacity Blocks for ML) for the Karpenter cudaefa and neuron NodePools"
   type        = bool
   default     = false
 }
@@ -650,6 +650,24 @@ variable "karpenter_cr_capacity_types" {
   description = "Karpenter capacity types for capacity reservations: 'on-demand', 'spot', 'reserved'"
   type        = list(string)
   default     = ["on-demand"]
+}
+
+variable "karpenter_cr_neuron_ids" {
+  description = "List of capacity reservation IDs for the neuron NodePool (ODCR or Capacity Blocks, e.g., trn2.48xlarge ['cr-xxx']). The reservation must be in neuron_az."
+  type        = list(string)
+  default     = []
+}
+
+variable "karpenter_cr_neuron_tags" {
+  description = "Tags to select capacity reservations for the neuron NodePool (e.g., {purpose = 'trn2-inference'})"
+  type        = map(string)
+  default     = {}
+}
+
+variable "karpenter_cr_neuron_capacity_types" {
+  description = "Karpenter capacity types for the neuron NodePool when a neuron reservation is set. Keep 'on-demand' so inf2/trn1 still launch; 'reserved' alone restricts the pool to the reservation."
+  type        = list(string)
+  default     = ["reserved", "on-demand"]
 }
 
 #---------------------------------------------------------------

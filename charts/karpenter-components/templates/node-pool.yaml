@@ -24,7 +24,20 @@ spec:
       - key: karpenter.sh/capacity-type
         operator: In
         values:
+          {{- /*
+            A Neuron capacity reservation (ODCR or Capacity Block, e.g. trn2.48xlarge) changes the
+            capacity types only when one is actually configured, so enabling cr for cudaefa alone
+            leaves this pool exactly as before. With the default ["reserved", "on-demand"], instance
+            types the reservation covers launch into it, and every other type in this pool
+            (inf2, trn1) still launches on-demand.
+          */}}
+          {{- if and .Values.cr.enabled (or (gt (len .Values.cr.neuron.ids) 0) (gt (len .Values.cr.neuron.tags) 0)) .Values.cr.neuron.capacity_types }}
+          {{- range .Values.cr.neuron.capacity_types }}
+          - {{ . | quote }}
+          {{- end }}
+          {{- else }}
           - {{ .Values.capacity_type | quote }}
+          {{- end }}
       - key: node.kubernetes.io/instance-type
         operator: In
         values:

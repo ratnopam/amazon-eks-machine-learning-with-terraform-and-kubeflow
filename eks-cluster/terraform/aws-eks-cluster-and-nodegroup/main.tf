@@ -1371,6 +1371,10 @@ resource "helm_release" "karpenter_components" {
           capacity_types: ${jsonencode(var.karpenter_cr_capacity_types)}
           ids: ${jsonencode(var.karpenter_cr_cudaefa_ids)}
           tags: ${jsonencode(var.karpenter_cr_cudaefa_tags)}
+        neuron:
+          capacity_types: ${jsonencode(var.karpenter_cr_neuron_capacity_types)}
+          ids: ${jsonencode(var.karpenter_cr_neuron_ids)}
+          tags: ${jsonencode(var.karpenter_cr_neuron_tags)}
       kai: ${jsonencode(local.kai_karpenter_values)}
     EOT
   ]

@@ -87,6 +87,21 @@ spec:
     - tags:
         "kubernetes.io/cluster/{{ .Values.cluster_id }}": "owned"
 
+  {{- if and .Values.cr.enabled (or (gt (len .Values.cr.neuron.ids) 0) (gt (len .Values.cr.neuron.tags) 0)) }}
+  # The reservation must be in var.neuron_az: only that AZ's subnet carries the
+  # karpenter.sh/discovery/neuron tag selected above.
+  capacityReservationSelectorTerms:
+    {{- range .Values.cr.neuron.ids }}
+    - id: {{ . }}
+    {{- end }}
+    {{- if gt (len .Values.cr.neuron.tags) 0 }}
+    - tags:
+        {{- range $key, $value := .Values.cr.neuron.tags }}
+        {{ $key }}: {{ $value | quote }}
+        {{- end }}
+    {{- end }}
+  {{- end }}
+
   amiSelectorTerms:
     # NOTE: 'neuron' EC2NodeClass — used by the 'neuron' NodePool for AWS Trainium /
     # Inferentia workloads. Same alias-staleness issue as the 'default' class above.

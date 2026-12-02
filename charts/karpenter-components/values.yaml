@@ -5,11 +5,19 @@ consolidate_after: "600s"
 capacity_type: "on-demand"
 max_pods: 20
 
-# Capacity Reservation Configuration (ODCR and Capacity Blocks for ML, cudaefa only)
+# Capacity Reservation Configuration (ODCR and Capacity Blocks for ML; cudaefa and neuron NodePools)
 cr:
   enabled: false
   cudaefa:
     capacity_types:
+      - "on-demand"
+    ids: []
+    tags: {}
+  # Applied only when ids or tags are set. "on-demand" keeps the pool's other instance
+  # types (inf2, trn1) launching normally while the reserved type uses the reservation.
+  neuron:
+    capacity_types:
+      - "reserved"
       - "on-demand"
     ids: []
     tags: {}

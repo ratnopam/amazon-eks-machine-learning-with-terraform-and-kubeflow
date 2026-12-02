@@ -288,6 +288,38 @@ terraform apply -var="profile=default" -var="region=us-west-2" \
   -var='karpenter_cr_cudaefa_tags={"purpose":"ml-training"}'
 ```
 
+#### Using Capacity Reservations for Neuron (Trainium2)
+
+trn2.48xlarge is usually bought as a Capacity Block. The `neuron` NodePool consumes a reservation the same way the `cudaefa` pool does.
+
+**Requirements:**
+- `neuron_az` must match the reservation's Availability Zone.
+- `karpenter_cr_enabled=true` turns on Karpenter's `reservedCapacity` feature gate.
+
+**What changes:**
+- The pool's capacity types become `karpenter_cr_neuron_capacity_types`, default `["reserved","on-demand"]`.
+  - Instance types the reservation covers launch into it.
+  - Every other Neuron type in the pool (inf2, trn1) still launches on-demand.
+  - Set `["reserved"]` to restrict the pool to the reservation.
+- The change only applies when `karpenter_cr_neuron_ids` or `karpenter_cr_neuron_tags` is set. Without either, the pool is unchanged.
+
+```bash
+terraform apply -var="profile=default" -var="region=us-east-2" \
+  -var="cluster_name=my-eks-cluster" \
+  -var='azs=["us-east-2a","us-east-2b","us-east-2c"]' \
+  -var="import_path=s3://<YOUR_S3_BUCKET>/eks-ml-platform/" \
+  -var="neuron_az=<AZ of the reservation>" \
+  -var="karpenter_cr_enabled=true" \
+  -var='karpenter_cr_neuron_ids=["cr-xxxxx"]'
+```
+
+**Verify** that the node launched into the reservation:
+```bash
+kubectl get nodes -l karpenter.sh/nodepool=neuron -L node.kubernetes.io/instance-type,karpenter.sh/capacity-type
+```
+
+**Prepaid nodes and disruption.** The pool's `WhenEmpty` disruption removes an empty node after `karpenter_consolidate_after`, and inside a Capacity Block it can be relaunched. A prepaid node gains nothing from being reclaimed, so consider raising `karpenter_consolidate_after` while a block is active. EC2 reclaims the node when the block ends.
+
 ### 6. Create Home Folders on Shared Storage
 
 ```bash
